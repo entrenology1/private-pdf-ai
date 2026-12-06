@@ -5,122 +5,158 @@ Two helpers, exactly like in the guide:
   - the writer (a local Llama model running in Ollama) reads only those pages and answers
 
 Usage:
-  python brain.py index pdfs           # step 5: build the index from a folder of PDFs
-  python brain.py ask "your question"   # steps 6 and 7: search, then answer with sources
+  python brain.py index pdfs               # step 5: build the index from a folder of PDFs
+  python brain.py peek pdfs/file.pdf       # step 4: see the pieces the program reads from one PDF
+  python brain.py search "your words"      # step 6: search only, no AI
+  python brain.py ask "your question"      # step 7: search, then the local AI answers with sources
 """
-import json
-import os
-import pickle
-import sys
-import time
+import sys, os, re, json, time, pickle
 import urllib.request
-from pathlib import Path
-
+from concurrent.futures import ProcessPoolExecutor
+import numpy as np
 from pypdf import PdfReader
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import linear_kernel
+from sklearn.feature_extraction.text import CountVectorizer
 
-INDEX_FILE = "index.pkl"
-CHUNK_WORDS = 200       # step 4: size of each small piece
-OVERLAP_WORDS = 40      # pieces overlap so a sentence is never cut in half
-TOP_K = 5               # the writer reads only the 5 best pieces
+INDEX = "brain_index.pkl"
+CHUNK = 800      # characters in one piece
+OVERLAP = 150    # characters shared with the next piece
 MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2")
-OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434/api/generate")
+OLLAMA = "http://localhost:11434/api/chat"
 
 
-def read_pages(folder):
-    """Step 3: read the words out of every page of every PDF."""
-    pages = []
-    for pdf in sorted(Path(folder).glob("**/*.pdf")):
-        try:
-            reader = PdfReader(pdf)
-        except Exception as error:  # a broken PDF should not stop the others
-            print(f"  skipped {pdf.name}: {error}")
-            continue
-        for number, page in enumerate(reader.pages, start=1):
-            text = " ".join((page.extract_text() or "").split())
-            if text:
-                pages.append({"file": pdf.name, "page": number, "text": text})
-    return pages
-
-
-def chunk(pages):
-    """Step 4: cut every page into small overlapping pieces."""
+# STEP 3: read every page of one PDF
+def read_pdf(path):
     pieces = []
-    step = CHUNK_WORDS - OVERLAP_WORDS
-    for p in pages:
-        words = p["text"].split()
-        for start in range(0, max(len(words), 1), step):
-            piece = " ".join(words[start:start + CHUNK_WORDS])
-            if piece:
-                pieces.append({"file": p["file"], "page": p["page"], "text": piece})
-            if start + CHUNK_WORDS >= len(words):
-                break
+    name = os.path.basename(path)
+    try:
+        pages = PdfReader(path).pages
+    except Exception as e:
+        print("  skipped", name, "->", e)
+        return pieces
+    for page_no, page in enumerate(pages, start=1):
+        text = page.extract_text() or ""
+        text = re.sub(r"\s+", " ", text).strip()
+        # STEP 4: cut the page into overlapping pieces
+        step = CHUNK - OVERLAP
+        for start in range(0, len(text), step):
+            piece = text[start:start + CHUNK]
+            if len(piece) > 80:
+                pieces.append((name, page_no, piece))
     return pieces
 
 
+# STEP 5: build the index once (BM25)
 def build_index(folder):
-    """Step 5: build the index once and save it to disk."""
-    if not Path(folder).is_dir():
-        Path(folder).mkdir(parents=True)
-        sys.exit(f"Created the folder '{folder}'. Put your PDFs inside it and run this again.")
-    pages = read_pages(folder)
-    if not pages:
-        sys.exit(f"No readable PDF pages found in '{folder}'. Scanned PDFs need OCR first.")
-    pieces = chunk(pages)
-    vectorizer = TfidfVectorizer(stop_words="english", ngram_range=(1, 2), sublinear_tf=True)
-    matrix = vectorizer.fit_transform(p["text"] for p in pieces)
-    with open(INDEX_FILE, "wb") as f:
-        pickle.dump({"vectorizer": vectorizer, "matrix": matrix, "pieces": pieces}, f)
-    files = len({p["file"] for p in pages})
-    print(f"Indexed {files} PDFs, {len(pages)} pages, {len(pieces)} pieces -> {INDEX_FILE}")
+    if not os.path.isdir(folder):
+        os.makedirs(folder)
+        print(f"Created the folder '{folder}'. Put your PDFs inside it and run this again.")
+        return
+    t0 = time.time()
+    files = [os.path.join(root, f)
+             for root, _, names in os.walk(folder)
+             for f in names if f.lower().endswith(".pdf")]
+    if not files:
+        print(f"No PDFs found in '{folder}'. Copy some PDFs into it and run this again.")
+        return
+    print(f"reading {len(files)} PDFs ...")
+    with ProcessPoolExecutor() as pool:
+        results = pool.map(read_pdf, files, chunksize=64)
+        pieces = [p for r in results for p in r]
+    t1 = time.time()
+    print(f"read {len(files)} PDFs in {t1 - t0:.1f} s")
+    print(f"-> {len(pieces)} searchable pieces")
+    if not pieces:
+        print("No real text found. Scanned PDFs need OCR first (for example OCRmyPDF).")
+        return
+
+    vec = CountVectorizer(stop_words="english")
+    tf = vec.fit_transform(p[2] for p in pieces)
+    tf = tf.tocsc().astype(np.float32)
+    n = tf.shape[0]
+    df = np.diff(tf.indptr)            # pieces that use each word
+    idf = np.log(1 + (n - df + 0.5) / (df + 0.5))
+    length = np.asarray(tf.sum(axis=1)).ravel()
+    k1, b = 1.5, 0.75
+    tf = tf.tocoo()
+    norm = k1 * (1 - b + b * length[tf.row] / length.mean())
+    tf.data = tf.data * (k1 + 1) / (tf.data + norm)
+    tf.data = tf.data * idf[tf.col]
+    index = {"vocab": vec.vocabulary_,
+             "matrix": tf.tocsc(), "pieces": pieces}
+    with open(INDEX, "wb") as f:
+        pickle.dump(index, f)
+    print(f"index built in {time.time() - t1:.1f} s")
 
 
-def search(question, index):
-    """Step 6: find the best pieces for a question."""
-    scores = linear_kernel(index["vectorizer"].transform([question]), index["matrix"]).ravel()
-    best = scores.argsort()[::-1][:TOP_K]
-    return [(float(scores[i]), index["pieces"][i]) for i in best if scores[i] > 0]
+# STEP 6: search in milliseconds
+def search(question, k=5):
+    if not os.path.exists(INDEX):
+        sys.exit("No index yet. Run: python brain.py index pdfs")
+    t0 = time.time()
+    with open(INDEX, "rb") as f:
+        idx = pickle.load(f)
+    t1 = time.time()
+    words = re.findall(r"\w\w+", question.lower())
+    cols = [idx["vocab"][w] for w in words if w in idx["vocab"]]
+    if not cols:
+        return []
+    scores = idx["matrix"][:, cols].sum(axis=1)
+    scores = np.asarray(scores).ravel()
+    best = np.argsort(-scores)[:k]
+    ms = (time.time() - t1) * 1000
+    print(f"index loaded in {t1 - t0:.2f} s")
+    print(f"searched {len(idx['pieces'])} pieces in {ms:.0f} ms")
+    return [idx["pieces"][i] + (float(scores[i]),)
+            for i in best if scores[i] > 0]
 
 
-def ask_local_ai(question, hits):
-    """Step 7: the local AI answers using only the pages we found."""
-    sources = "\n\n".join(f"[{n}] ({h['file']}, page {h['page']})\n{h['text']}"
-                          for n, (_, h) in enumerate(hits, start=1))
-    prompt = ("Answer the question using ONLY the sources below. "
-              "Cite sources like [1]. If the answer is not in the sources, say you don't know.\n\n"
-              f"Sources:\n{sources}\n\nQuestion: {question}\nAnswer:")
-    body = json.dumps({"model": MODEL, "prompt": prompt, "stream": False}).encode()
-    request = urllib.request.Request(OLLAMA_URL, data=body, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=300) as response:
-        return json.loads(response.read())["response"].strip()
-
+# STEP 7: the local AI answers, only from those pages
+RULE = ("Answer using ONLY the sources below. "
+        "After every fact, cite the source like [2]. "
+        "If the answer is not in the sources, "
+        "say you don't know.")
 
 def ask(question):
-    if not Path(INDEX_FILE).exists():
-        sys.exit("No index yet. Run: python brain.py index pdfs")
-    with open(INDEX_FILE, "rb") as f:
-        index = pickle.load(f)
-    start = time.perf_counter()
-    hits = search(question, index)
-    ms = (time.perf_counter() - start) * 1000
+    hits = search(question)
     if not hits:
-        print("No page in your PDFs matches that question.")
+        print("Nothing in your PDFs matches that.")
         return
-    print(f"Found {len(hits)} pages in {ms:.1f} ms:")
-    for n, (score, h) in enumerate(hits, start=1):
-        print(f"  [{n}] {h['file']}, page {h['page']}  (score {score:.2f})")
+    sources = ""
+    for i, (file, page, text, score) in enumerate(hits, 1):
+        print(f"  [{i}] {file}, page {page}")
+        sources += f"[{i}] ({file}, page {page}) {text}\n\n"
+    prompt = f"{RULE}\n\nSOURCES:\n{sources}QUESTION: {question}"
+    body = json.dumps({
+        "model": MODEL, "stream": False,
+        "messages": [{"role": "user", "content": prompt}],
+    }).encode()
+    req = urllib.request.Request(
+        OLLAMA, body, {"Content-Type": "application/json"})
     try:
-        print("\n" + ask_local_ai(question, hits))
-    except Exception:
-        print(f"\nThe local AI is not running, so here is the best page instead.\n"
-              f"(Start Ollama and run: ollama pull {MODEL})\n\n{hits[0][1]['text'][:600]}...")
+        reply = json.load(urllib.request.urlopen(req, timeout=300))
+        print("\nANSWER:\n" + reply["message"]["content"])
+    except OSError:
+        print("\nOllama is not running, or the model is missing.")
+        print(f"(Open Ollama, then run: ollama pull {MODEL})")
+        print("Here are the best passages instead:")
+        for i, (f, p, t, s) in enumerate(hits, 1):
+            print(f"\n[{i}] {f}, page {p}\n{t[:400]}...")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 3 and sys.argv[1] == "index":
-        build_index(sys.argv[2])
-    elif len(sys.argv) >= 3 and sys.argv[1] == "ask":
-        ask(" ".join(sys.argv[2:]))
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    arg = " ".join(sys.argv[2:])
+    if cmd == "index" and arg:
+        build_index(arg)
+    elif cmd == "ask" and arg:
+        ask(arg)
+    elif cmd == "search" and arg:
+        for i, (f, p, t, s) in enumerate(search(arg, k=3), 1):
+            print(f"[{i}] {f} p.{p}: {t[:24]}...")
+    elif cmd == "peek" and arg:
+        pieces = read_pdf(arg)
+        print(f"{len(pieces)} pieces from {os.path.basename(arg)}")
+        for f, p, t in pieces[:2]:
+            print(f"page {p}: {t[:38]}...")
     else:
         print(__doc__)
